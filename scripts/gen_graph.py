@@ -42,22 +42,40 @@ recent = sum(c for _, c in last)
 lap = max(11.0, 22.0 - recent * 0.25)        # more activity -> faster laps
 kmh = min(350, 120 + recent * 6)
 
-# closed circuit: hairpins, esses and a chicane, smoothed with a Catmull-Rom spline
-PTS = [(400, 530), (250, 530), (110, 525), (58, 478), (100, 432), (215, 440), (285, 405), (255, 352),
-       (140, 345), (70, 300), (62, 205), (105, 140), (185, 132), (228, 180), (232, 252), (300, 285),
-       (366, 245), (378, 160), (448, 122), (535, 140), (552, 215), (505, 275), (432, 318), (425, 390),
-       (492, 425), (570, 388), (590, 300), (600, 185), (668, 125), (770, 122), (842, 170), (828, 243),
-       (750, 262), (680, 292), (700, 350), (788, 362), (846, 420), (832, 500), (758, 535), (672, 505),
-       (590, 478), (505, 530)]
-PTS = [(x, y + 14) for x, y in PTS]
-N = len(PTS)
-SEGS = []
-for i in range(N):
-    p0, p1, p2, p3 = (PTS[(i + k - 1) % N] for k in range(4))
-    SEGS.append((p1, tuple(p1[j] + (p2[j] - p0[j]) / 6 for j in range(2)),
-                 tuple(p2[j] - (p3[j] - p1[j]) / 6 for j in range(2)), p2))
-d = f"M{PTS[0][0]},{PTS[0][1]} " + " ".join(
-    "C" + " ".join(f"{x:.1f},{y:.1f}" for x, y in s[1:]) for s in SEGS) + " Z"
+# closed circuit: straights joined by rounded corners, as (x, y, corner size)
+CORNERS = [(90, 530, 70), (70, 405, 45), (200, 345, 55), (85, 230, 55), (180, 150, 65), (375, 160, 80),
+           (430, 295, 60), (545, 295, 55), (600, 150, 70), (800, 150, 80), (845, 290, 60), (690, 345, 40),
+           (715, 425, 40), (840, 455, 35), (795, 530, 50)]
+START = (450, 530)
+
+
+def toward(a, b, dist):
+    f = dist / (math.dist(a, b) or 1)
+    return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+
+
+def line(a, b):
+    return (a, toward(a, b, math.dist(a, b) / 3), toward(b, a, math.dist(a, b) / 3), b)
+
+
+SEGS, BENDS, here = [], [], START
+for i, (x, y, r) in enumerate(CORNERS):
+    v = (x, y)
+    enter = toward(v, CORNERS[i - 1][:2] if i else START, r)
+    leave = toward(v, CORNERS[i + 1][:2] if i + 1 < len(CORNERS) else START, r)
+    bend = (enter, toward(enter, v, r * .6), toward(leave, v, r * .6), leave)
+    SEGS += [line(here, enter), bend]
+    BENDS.append(bend)
+    here = leave
+SEGS.append(line(here, START))
+
+
+def curve(s):
+    return "C" + " ".join(f"{x:.1f},{y:.1f}" for x, y in s[1:])
+
+
+d = f"M{START[0]},{START[1]} " + " ".join(curve(s) for s in SEGS) + " Z"
+kerbs = " ".join(f"M{s[0][0]:.1f},{s[0][1]:.1f} {curve(s)}" for s in BENDS)
 
 
 def bez(seg, t):
@@ -66,9 +84,12 @@ def bez(seg, t):
     return tuple(m**3 * p0[i] + 3 * m * m * t * c1[i] + 3 * m * t * t * c2[i] + t**3 * p1[i] for i in range(2))
 
 
-samples = [bez(s, k / 30) for s in SEGS for k in range(30)]
+samples = []
+for seg in SEGS:
+    count = max(1, round(math.dist(seg[0], seg[3]) / 4))
+    samples += [bez(seg, k / count) for k in range(count)]
 n = len(samples)
-step = [math.dist(samples[i], samples[(i + 1) % n]) for i in range(n)]
+step = [math.dist(samples[i], samples[(i + 1) % n]) or 1e-6 for i in range(n)]
 cum = [0.0]
 for x in step:
     cum.append(cum[-1] + x)
@@ -138,7 +159,7 @@ lights = "".join(
     f'<circle cx="{758+i*26}" cy="30" r="8" fill="#e10600" opacity=".18">'
     f'<animate attributeName="opacity" calcMode="discrete" values=".18;1;.18" keyTimes="0;{.1+i*.12:.2f};0.8" dur="5s" repeatCount="indefinite"/></circle>'
     for i in range(5))
-sx, sy = PTS[0]
+sx, sy = START
 flag = "".join(f'<rect x="{sx-6+c*6}" y="{sy-18+r*6}" width="6" height="6" fill="{"#fff" if (r+c) % 2 else "#111"}"/>'
                for r in range(6) for c in range(2))
 W, H = 900, 610
@@ -146,12 +167,11 @@ with open("assets/race-track.svg", "w", encoding="utf-8") as f:
     f.write(f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" {FONT}>
 <rect width="{W}" height="{H}" rx="14" fill="#0d1117" stroke="#30363d"/>
 <text x="24" y="36" font-size="20" font-weight="800" font-style="italic" letter-spacing="1" fill="#fff">JEEVAN <tspan fill="#e10600">GRAND PRIX</tspan></text>{lights}{hud_svg}
-<g fill="none" stroke-linejoin="round" stroke-linecap="round">
-<path d="{d}" stroke="#123524" stroke-width="44"/>
-<path d="{d}" stroke="#e6edf3" stroke-width="32"/>
-<path d="{d}" stroke="#e10600" stroke-width="32" stroke-dasharray="9 9" stroke-linecap="butt"/>
-<path d="{d}" stroke="#2d333b" stroke-width="26"/>
-<path d="{d}" stroke="#fff" stroke-opacity=".25" stroke-width="1.5" stroke-dasharray="7 11"/></g>
+<g fill="none" stroke-linejoin="round">
+<path d="{kerbs}" stroke="#f0f3f6" stroke-width="36"/>
+<path d="{kerbs}" stroke="#e10600" stroke-width="36" stroke-dasharray="8 8"/>
+<path d="{d}" stroke="#8b949e" stroke-width="30"/>
+<path d="{d}" stroke="#262c36" stroke-width="27"/></g>
 {flag}{marks}{trail}
 <g>{drive(rotate='rotate="auto" ')}{car}</g>
 <g font-size="11" fill="#8b949e"><circle cx="31" cy="584" r="6" fill="#ffd60a"/><text x="44" y="588">commit day (number = contributions)</text>
