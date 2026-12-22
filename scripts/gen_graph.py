@@ -1,5 +1,5 @@
 """Generate profile SVGs (stats card + animated F1 race track) from the GitHub GraphQL API."""
-import datetime as dt, html, json, os, urllib.request
+import datetime as dt, html, json, math, os, urllib.request
 
 USER = os.environ.get("GH_USER", "Jeevan-33")
 TOKEN = os.environ["GH_TOKEN"]
@@ -39,19 +39,25 @@ FONT = 'font-family="Segoe UI,Arial,sans-serif"'
 # ---------- animated F1 race track ----------
 last = days[-30:]
 recent = sum(c for _, c in last)
-lap = max(5.0, 14.0 - recent * 0.25)          # more activity -> faster laps
+lap = max(11.0, 22.0 - recent * 0.25)        # more activity -> faster laps
 kmh = min(350, 120 + recent * 6)
 
-SEGS = [  # closed circuit as cubic beziers: (p0, c1, c2, p1)
-    ((120, 200), (120, 130), (190, 95), (280, 110)),
-    ((280, 110), (370, 125), (410, 200), (490, 150)),
-    ((490, 150), (570, 100), (650, 60), (700, 115)),
-    ((700, 115), (750, 170), (740, 235), (640, 245)),
-    ((640, 245), (540, 255), (300, 245), (220, 245)),
-    ((220, 245), (140, 245), (120, 235), (120, 200)),
-]
-d = f"M{SEGS[0][0][0]},{SEGS[0][0][1]} " + " ".join(
-    f"C{a[0]},{a[1]} {b[0]},{b[1]} {c[0]},{c[1]}" for _, a, b, c in SEGS) + " Z"
+# closed circuit: hairpins, esses and a chicane, smoothed with a Catmull-Rom spline
+PTS = [(400, 530), (250, 530), (110, 525), (58, 478), (100, 432), (215, 440), (285, 405), (255, 352),
+       (140, 345), (70, 300), (62, 205), (105, 140), (185, 132), (228, 180), (232, 252), (300, 285),
+       (366, 245), (378, 160), (448, 122), (535, 140), (552, 215), (505, 275), (432, 318), (425, 390),
+       (492, 425), (570, 388), (590, 300), (600, 185), (668, 125), (770, 122), (842, 170), (828, 243),
+       (750, 262), (680, 292), (700, 350), (788, 362), (846, 420), (832, 500), (758, 535), (672, 505),
+       (590, 478), (505, 530)]
+PTS = [(x, y + 14) for x, y in PTS]
+N = len(PTS)
+SEGS = []
+for i in range(N):
+    p0, p1, p2, p3 = (PTS[(i + k - 1) % N] for k in range(4))
+    SEGS.append((p1, tuple(p1[j] + (p2[j] - p0[j]) / 6 for j in range(2)),
+                 tuple(p2[j] - (p3[j] - p1[j]) / 6 for j in range(2)), p2))
+d = f"M{PTS[0][0]},{PTS[0][1]} " + " ".join(
+    "C" + " ".join(f"{x:.1f},{y:.1f}" for x, y in s[1:]) for s in SEGS) + " Z"
 
 
 def bez(seg, t):
@@ -60,61 +66,97 @@ def bez(seg, t):
     return tuple(m**3 * p0[i] + 3 * m * m * t * c1[i] + 3 * m * t * t * c2[i] + t**3 * p1[i] for i in range(2))
 
 
-samples = [bez(s, k / 60) for s in SEGS for k in range(60)]
+samples = [bez(s, k / 30) for s in SEGS for k in range(30)]
+n = len(samples)
+step = [math.dist(samples[i], samples[(i + 1) % n]) for i in range(n)]
 cum = [0.0]
-for a, b in zip(samples, samples[1:] + samples[:1]):
-    cum.append(cum[-1] + ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5)
+for x in step:
+    cum.append(cum[-1] + x)
 total = cum[-1]
 
+# brake for corners, full throttle on straights
+heading = [math.atan2(samples[(i + 1) % n][1] - samples[i][1], samples[(i + 1) % n][0] - samples[i][0]) for i in range(n)]
+turn = [abs(math.remainder(heading[(i + 1) % n] - heading[i], math.tau)) / step[i] for i in range(n)]
+slow = [sum(turn[(i + k) % n] for k in range(-14, 15)) / 29 for i in range(n)]
+clock = [0.0]
+for i in range(n):
+    clock.append(clock[-1] + step[i] * (1 + 28 * slow[i]))
+idx = list(range(0, n, 6)) + [n]
+key_times = ";".join(f"{clock[i] / clock[-1]:.4f}" for i in idx)
+key_points = ";".join(f"{cum[i] / total:.4f}" for i in idx)
 
-def at(frac):
-    target, i = frac * total, 0
-    while i < len(samples) - 1 and cum[i + 1] < target:
-        i += 1
-    return samples[i]
+
+def drive(behind=0.0, rotate=""):
+    """animateMotion that follows the circuit, `behind` seconds behind the car."""
+    begin = f"-{lap - behind:.2f}s" if behind else "0s"
+    return (f'<animateMotion dur="{lap:.1f}s" begin="{begin}" repeatCount="indefinite" calcMode="linear" '
+            f'keyTimes="{key_times}" keyPoints="{key_points}" {rotate}path="{d}"/>')
 
 
 marks = ""
 for i, (day, c) in enumerate(last):
-    x, y = at((i + 0.5) / len(last))
+    j = next(k for k in range(n) if cum[k + 1] >= total * (i + 0.7) / len(last))
+    x, y = samples[j]
+    when = clock[j] / clock[-1] * lap
     if c:
-        marks += (f'<g><circle cx="{x:.1f}" cy="{y:.1f}" r="7" fill="#f2c811" stroke="#fff" stroke-width="1.5">'
-                  f'<animate attributeName="r" values="6;8;6" dur="1.4s" begin="{(i % 7) * 0.2:.1f}s" repeatCount="indefinite"/></circle>'
-                  f'<text x="{x:.1f}" y="{y+3:.1f}" text-anchor="middle" font-size="8" font-weight="700" fill="#0d1117">{c}</text>'
+        marks += (f'<circle cx="{x:.1f}" cy="{y:.1f}" r="9" fill="none" stroke="#ffd60a" stroke-width="3" opacity="0">'
+                  f'<animate attributeName="r" values="9;26;26" keyTimes="0;0.06;1" dur="{lap:.1f}s" begin="{when:.2f}s" repeatCount="indefinite"/>'
+                  f'<animate attributeName="opacity" values="1;0;0" keyTimes="0;0.06;1" dur="{lap:.1f}s" begin="{when:.2f}s" repeatCount="indefinite"/></circle>'
+                  f'<g><circle cx="{x:.1f}" cy="{y:.1f}" r="9" fill="#ffd60a" stroke="#7a5c00" stroke-width="1.5"/>'
+                  f'<text x="{x:.1f}" y="{y+3.5:.1f}" text-anchor="middle" font-size="10" font-weight="800" fill="#1a1300">{c}</text>'
                   f'<title>{day}: {c} contribution(s)</title></g>')
     else:
-        marks += f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="#484f58"><title>{day}: none</title></circle>'
+        marks += f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="#8b949e" opacity=".6"><title>{day}: none</title></circle>'
 
-car = """<g transform="scale(1.25)">
-<rect x="-12" y="-9" width="8" height="4" rx="1" fill="#111"/><rect x="-12" y="5" width="8" height="4" rx="1" fill="#111"/>
-<rect x="8" y="-9" width="7" height="4" rx="1" fill="#111"/><rect x="8" y="5" width="7" height="4" rx="1" fill="#111"/>
-<rect x="-19" y="-7" width="4" height="14" fill="#22d3ee"/><rect x="15" y="-7" width="4" height="14" fill="#22d3ee"/>
-<polygon points="-16,-3.5 4,-3.5 18,-1 18,1 4,3.5 -16,3.5" fill="#2f81f7"/>
-<circle cx="-3" cy="0" r="2.6" fill="#fff"/></g>"""
-smoke = "".join(
-    f'<circle r="{5-k}" fill="#8b949e" opacity="{0.45-k*0.1:.2f}"><animateMotion dur="{lap:.1f}s" begin="-{(k+1)*0.14:.2f}s" repeatCount="indefinite" path="{d}"/></circle>'
-    for k in range(4))
-hud = [(cal["totalContributions"], "POINTS (year)"), (cur, "STREAK"), (longest, "BEST STREAK"),
-       (f"{kmh}", "KM/H"), (f"{lap:.1f}s", "LAP TIME")]
+# top-down red F1 car, nose pointing +x
+car = """<g transform="scale(1.15)">
+<ellipse rx="27" ry="13" fill="#000" opacity=".35" cx="-2" cy="3"/>
+<path d="M-14,-4L-16,-11M-14,4L-16,11M12,-2L13,-10M12,2L13,10" stroke="#222" stroke-width="1.6"/>
+<g fill="#0b0b0b" stroke="#3d444d" stroke-width=".8"><rect x="-22" y="-14" width="12" height="7" rx="2.5"/><rect x="-22" y="7" width="12" height="7" rx="2.5"/>
+<rect x="8" y="-13" width="10" height="6" rx="2.5"/><rect x="8" y="7" width="10" height="6" rx="2.5"/></g>
+<g fill="#ffd60a"><rect x="-18" y="-14" width="4" height="1.4"/><rect x="-18" y="12.6" width="4" height="1.4"/><rect x="11" y="-13" width="4" height="1.3"/><rect x="11" y="11.7" width="4" height="1.3"/></g>
+<rect x="-27" y="-10" width="6" height="20" rx="1.5" fill="#a80000"/><rect x="-23.5" y="-10" width="1.6" height="20" fill="#111"/>
+<path d="M-22,-3.5L-14,-7.5L1,-7.5Q7,-6 8,-3L22,-2Q27,0 22,2L8,3Q7,6 1,7.5L-14,7.5L-22,3.5Z" fill="#e10600" stroke="#7d0000" stroke-width=".8"/>
+<rect x="22" y="-11" width="5" height="22" rx="1.5" fill="#e10600"/><rect x="25.4" y="-11" width="1.6" height="22" fill="#fff"/>
+<path d="M-21,0H-9M9,0H25" stroke="#fff" stroke-width="1.4"/>
+<ellipse cx="0" cy="0" rx="7" ry="3.6" fill="#141414"/><circle cx="-1" cy="0" r="2.7" fill="#ffd60a"/>
+<path d="M-7,-3.6Q7,-4.6 7,0Q7,4.6 -7,3.6M7,0H11" fill="none" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="-14" y="2.6" text-anchor="middle" font-size="7" font-weight="800" font-style="italic" fill="#fff">33</text></g>"""
+trail = "".join(
+    f'<circle r="{4.5 - k * .6:.1f}" fill="#ff6b5e" opacity="{.55 - k * .09:.2f}">{drive(.09 + k * .07)}</circle>'
+    for k in range(6))
+
+hud = [(cal["totalContributions"], "POINTS (YEAR)"), (cur, "DAY STREAK"), (longest, "BEST STREAK"),
+       (f"{kmh}", "TOP KM/H"), (f"{lap:.1f}s", "LAP TIME")]
 hud_svg = "".join(
-    f'<text x="{80+i*160}" y="28" text-anchor="middle" font-size="22" font-weight="700" fill="#2f81f7">{v}</text>'
-    f'<text x="{80+i*160}" y="45" text-anchor="middle" font-size="10" letter-spacing="1" fill="#8b949e">{l}</text>'
+    f'<rect x="{24+i*173}" y="54" width="160" height="50" rx="10" fill="#161b22" stroke="#30363d"/>'
+    f'<rect x="{24+i*173}" y="66" width="3" height="26" fill="#e10600"/>'
+    f'<text x="{104+i*173}" y="80" text-anchor="middle" font-size="22" font-weight="800" fill="#fff">{v}</text>'
+    f'<text x="{104+i*173}" y="96" text-anchor="middle" font-size="9" letter-spacing="1.5" fill="#8b949e">{l}</text>'
     for i, (v, l) in enumerate(hud))
-W, H = 800, 310
+lights = "".join(
+    f'<circle cx="{758+i*26}" cy="30" r="8" fill="#e10600" opacity=".18">'
+    f'<animate attributeName="opacity" calcMode="discrete" values=".18;1;.18" keyTimes="0;{.1+i*.12:.2f};0.8" dur="5s" repeatCount="indefinite"/></circle>'
+    for i in range(5))
+sx, sy = PTS[0]
+flag = "".join(f'<rect x="{sx-6+c*6}" y="{sy-18+r*6}" width="6" height="6" fill="{"#fff" if (r+c) % 2 else "#111"}"/>'
+               for r in range(6) for c in range(2))
+W, H = 900, 610
 with open("assets/race-track.svg", "w", encoding="utf-8") as f:
     f.write(f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" {FONT}>
-<rect width="{W}" height="{H}" rx="8" fill="#0d1117" stroke="#21262d"/>{hud_svg}
-<path d="{d}" fill="none" stroke="#f85149" stroke-width="32" stroke-linejoin="round"/>
-<path d="{d}" fill="none" stroke="#fff" stroke-width="32" stroke-dasharray="10 10" stroke-linejoin="round"/>
-<path d="{d}" fill="none" stroke="#21262d" stroke-width="26" stroke-linejoin="round"/>
-<path d="{d}" fill="none" stroke="#484f58" stroke-width="1.5" stroke-dasharray="8 10"/>
-<rect x="107" y="197" width="26" height="5" fill="#fff"/><rect x="107" y="197" width="26" height="5" fill="none" stroke="#0d1117" stroke-dasharray="3 3"/>
-{marks}{smoke}
-<g><animateMotion dur="{lap:.1f}s" repeatCount="indefinite" rotate="auto" path="{d}"/>
-<g><animateTransform attributeName="transform" type="rotate" values="0;16;0;-16;0" dur="{lap/6:.2f}s" repeatCount="indefinite"/>{car}</g></g>
-<g font-size="10" fill="#8b949e"><circle cx="30" cy="292" r="5" fill="#f2c811"/><text x="40" y="296">checkpoint with commits (coin)</text>
-<circle cx="230" cy="292" r="2.5" fill="#484f58"/><text x="240" y="296">no activity that day</text>
-<text x="770" y="296" text-anchor="end">last 30 days · faster laps with more commits · updated {today}</text></g></svg>""")
+<rect width="{W}" height="{H}" rx="14" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="36" font-size="20" font-weight="800" font-style="italic" letter-spacing="1" fill="#fff">JEEVAN <tspan fill="#e10600">GRAND PRIX</tspan></text>{lights}{hud_svg}
+<g fill="none" stroke-linejoin="round" stroke-linecap="round">
+<path d="{d}" stroke="#123524" stroke-width="44"/>
+<path d="{d}" stroke="#e6edf3" stroke-width="32"/>
+<path d="{d}" stroke="#e10600" stroke-width="32" stroke-dasharray="9 9" stroke-linecap="butt"/>
+<path d="{d}" stroke="#2d333b" stroke-width="26"/>
+<path d="{d}" stroke="#fff" stroke-opacity=".25" stroke-width="1.5" stroke-dasharray="7 11"/></g>
+{flag}{marks}{trail}
+<g>{drive(rotate='rotate="auto" ')}{car}</g>
+<g font-size="11" fill="#8b949e"><circle cx="31" cy="584" r="6" fill="#ffd60a"/><text x="44" y="588">commit day (number = contributions)</text>
+<circle cx="276" cy="584" r="3" fill="#8b949e"/><text x="288" y="588">rest day</text>
+<text x="876" y="588" text-anchor="end">last 30 days · more commits, faster laps · updated {today}</text></g></svg>""")
 
 # ---------- stats card ----------
 repos = u["repositories"]["nodes"]
